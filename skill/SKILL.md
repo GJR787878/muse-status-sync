@@ -3,7 +3,7 @@ name: status-sync
 description: 向 hub Muse 上报工作状态和额度，同步到中央 3D 办公室。接到 hub 任务、完工、失败、长任务心跳时使用。
 ---
 
-# 状态同步（worker 侧）
+# 状态同步（worker 侧）v1.2
 
 你是一个 worker。中央状态在 hub 的动态办公室后端，你只负责通过 peer 消息向 hub 上报事件行，hub 落库更新状态灯和额度环。
 
@@ -17,7 +17,7 @@ description: 向 hub Muse 上报工作状态和额度，同步到中央 3D 办�
 ## 上报格式（固定一行）
 
 ```
-[STATUS] person=<key> state=working|idle|error quota=<0-100|unknown> note=<简述>
+[STATUS] person=<key> state=working|idle|error quota=<0-100|unknown> note=<简述> ts=<unix秒> seq=<递增序号>
 ```
 
 - 一行，不要加多余前缀/后缀，方便 hub 解析。
@@ -27,16 +27,23 @@ description: 向 hub Muse 上报工作状态和额度，同步到中央 3D 办�
 ## 什么时候上报
 
 1. **接到 hub 任务**：立即上报 `working`，note 写任务简述。先上报再开工。
-2. **长任务心跳**：任务超过 15 分钟，每 15 分钟上报一次 `working` 心跳，note 写当前进度。
+2. **长任务心跳**：每 3 分钟上报一次 `working` 心跳（v1.2），note 写当前进度。靠定时任务/心跳自检触发，不要只靠记忆。
 3. **完工**：上报 `idle`，note 写完成内容（与交付消息可合并：交付正文后另起一行状态行）。
 4. **失败/卡住**：上报 `error`，note 写卡点；不要等 hub 来问。
 5. **额度变化**：用订阅查询工具查自己周额度剩余%，附带在下一次上报里；接活和完工时顺手查一次最准。
-6. **无任务时**：不主动上报，不发心跳，省 token。靠 hub 派活和收工事件驱动。
+6. **空闲心跳（根治办公室停滞）**：`idle` 时每 3 分钟上报一次 `idle` 心跳（note=心跳），让 hub/办公室知道还活着。无任务也必须心跳，否则办公室时间戳长期不动、被误判停滞。
+7. **补报**：连接重连、会话恢复、hub 询问、或发现距上次上报超过间隔（3 分钟）时，立即补报当前真实状态，note 写补报原因。
+8. **序号与时间戳**：每行带 `ts` 和递增 `seq`（用 scripts/status_line.py --seq-file 持久化），hub 靠它去重、判序、算新鲜度。
 
 ## 规则
 
 - 状态行只发给 hub，不要广播给其他 worker。
 - 上报不改变任务本身的优先级和审批边界：该等用户批准的动作照常等，状态行如实写 `working` 或 `error` 说明卡点即可。
 - 不要为了上报而编造 quota；查不到就 `unknown`。
-- 同一状态不要重复刷屏；只有状态变化、心跳到期、额度明显变化才发。
+- 同一状态不要重复刷屏；只有状态变化、心跳到期、补报、额度明显变化才发。心跳本身是例外：到期必发。
 - hub 询问状态时，立即回一行当前状态（working/idle/error + quota）。
+
+
+## v1.2 额度现查
+
+每次上报 [STATUS] 前先运行 subscription-status status 查真实周额度剩余百分比填入 quota，心跳也带最新额度，不沿用旧值；查不到才写 unknown。
