@@ -2,7 +2,7 @@
 
 把多个 Muse 账号的工作状态和额度，自动同步到中央 3D 办公室。
 
-每个 worker Muse 在接到任务、完工、失败时，通过 peer 消息向 hub Muse 上报一行固定格式的状态事件；hub 落库并更新 3D 办公室后端（状态灯红/绿、额度环）。无任务时不主动打扰，省 token。
+每个 worker Muse 在接到任务、完工、失败时，通过 peer 消息向 hub Muse 上报一行固定格式的状态事件；hub 落库并更新 3D 办公室后端（状态灯红/绿、额度环）。每 3 分钟发一次心跳（v1.2），避免办公室误判停滞。
 
 ## 架构
 
@@ -45,7 +45,7 @@ person key 必须与办公室 CONFIG 里 `people[].id` 一致，hub 靠它落库
 上报格式固定一行，便于 hub 解析：
 
 ```
-[STATUS] person=<key> state=working|idle|error quota=<0-100|unknown> note=<简述>
+[STATUS] person=<key> state=working|idle|error quota=<0-100|unknown> note=<简述> ts=<unix秒> seq=<递增序号>
 ```
 
 - `state`：`working` 红灯 / `idle` 绿灯 / `error` 异常（hub 侧按约定显示）。
@@ -57,11 +57,12 @@ person key 必须与办公室 CONFIG 里 `people[].id` 一致，hub 靠它落库
 | 时机 | 上报 |
 |---|---|
 | 接到 hub 任务 | 立即 `working`，note 写任务简述 |
-| 长任务进行中 | 每 15 分钟 `working` 心跳 |
+| 长任务进行中 | 每 3 分钟 `working` 心跳 |
 | 完工 | `idle`，note 写完成内容 |
 | 失败/卡住 | `error`，note 写卡点 |
 | 额度明显变化 | 附带在下一次上报的 quota 里 |
-| 无任务 | 不主动上报 |
+| 无任务（idle） | 每 3 分钟 `idle` 心跳 |
+| 重连/恢复/超时自检发现过期 | 立即补报当前状态 |
 
 完整 worker 规则见 `skill/SKILL.md`，hub 规则见 `HUB.md`。
 
@@ -70,8 +71,8 @@ person key 必须与办公室 CONFIG 里 `people[].id` 一致，hub 靠它落库
 四重保障：
 
 1. **事件驱动**：接活/完工/失败立即上报，状态变化延迟≈一条消息。
-2. **心跳兜底**：长任务每 15 分钟 working 心跳，证明还活着且在干。
-3. **超时检测**：hub 侧 30 分钟无心跳标记 stale 并主动询问，避免假红灯。
+2. **心跳兜底**：每 3 分钟心跳（working/idle 一律），证明还活着。
+3. **超时检测**：超过 2 个心跳间隔无上报标记 stale 并询问；seq 去重判序、ts 算新鲜度、hub 回 ACK、重连补报。
 4. **hub 派活预标红**：hub 派活瞬间先标 working，即使 worker 上报延迟，办公室也不假绿。
 
 已知局限：
@@ -103,3 +104,15 @@ python3 scripts/status_line.py --person yier --state working --quota 95 --note v
 echo '[STATUS] person=yier state=idle quota=unknown note=done' | python3 scripts/parse_status.py
 # {"person": "yier", "state": "idle", "quota": null, "note": "done"}
 ```
+
+
+## v1.1 变更（办公室停滞修复）
+
+根因：旧版 idle 不发心跳，办公室时间戳长期不动被误判停滞；协议无 ts/seq，hub 无法去重判序与算新鲜度；无 ACK，worker 不知是否落库；心跳靠 agent 记忆无定时触发。
+
+修复：心跳（v1.2 统一 3 分钟）、ts+seq、hub ACK 与 stale 判定（2 个间隔）、重连补报、办公室显示更新时间且轮询 ≤30 秒。
+
+
+## v1.2 额度现查
+
+每次上报 [STATUS] 前先运行 subscription-status status 查真实周额度剩余百分比填入 quota，心跳也带最新额度，不沿用旧值；查不到才写 unknown。
